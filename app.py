@@ -126,17 +126,36 @@ logger = logging.getLogger("krishi")
 
 # LLM provider config
 GOOGLE_API_KEY             = os.getenv("GOOGLE_API_KEY", "").strip()
-GEMINI_MODEL               = os.getenv("GEMINI_MODEL", "gemini-1.5-flash").strip() or "gemini-1.5-flash"
+GEMINI_MODEL               = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+GEMINI_VISION_MODEL        = os.getenv("GEMINI_VISION_MODEL", "").strip()
+GEMINI_FALLBACK_MODELS     = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        "gemini-flash-latest,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3-flash-preview",
+    ).split(",")
+    if m.strip()
+]
 GEMINI_BASE_URL            = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_TIMEOUT_SECONDS     = max(5, min(30, int(os.getenv("GEMINI_TIMEOUT_SECONDS", "12"))))
 
 GROQ_API_KEY               = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL                 = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant").strip() or "llama-3.1-8b-instant"
+GROQ_MODEL                 = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+GROQ_FALLBACK_MODELS       = [
+    m.strip()
+    for m in os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-20b,llama-3.1-8b-instant").split(",")
+    if m.strip()
+]
 GROQ_BASE_URL              = "https://api.groq.com/openai/v1"
 GROQ_TIMEOUT_SECONDS       = max(5, min(30, int(os.getenv("GROQ_TIMEOUT_SECONDS", "12"))))
 
 OPENROUTER_API_KEY         = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL           = os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free").strip()
+OPENROUTER_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("OPENROUTER_FALLBACK_MODELS", "").split(",")
+    if m.strip()
+]
 OPENROUTER_BASE_URL        = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 OPENROUTER_SITE_NAME       = os.getenv("OPENROUTER_SITE_NAME", "Krishi.ai").strip()
 OPENROUTER_TIMEOUT_SECONDS = max(5, min(30, int(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "12"))))
@@ -845,15 +864,62 @@ Always confirm current eligibility and deadlines at the official portal or local
 class IncompleteModelAnswer(RuntimeError):
     pass
 
+_LEAK_LINE_PATTERNS = (
+    r"(?is)^\s*user\s+safety\s*:",
+    r"(?is)^\s*safety\s*(?:classification)?\s*:",
+    r"(?is)^\s*(?:live[- ]data note|output check|intent detected|reference excerpts|reliability rules|system prompt|combined reasoning note)\s*:",
+    r"(?is)^\s*(?:analysis|assistant|final)\s*:\s*(?:safe|unsafe|\w{1,25})\s*$",
+)
+
+
+def _sanitize_answer(text: str) -> str:
+    """Remove internal labels and provider error lines that can leak from the prompt."""
+    if not text:
+        return ""
+    kept: list[str] = []
+    for line in str(text).replace("\r\n", "\n").split("\n"):
+        if any(re.match(pattern, line) for pattern in _LEAK_LINE_PATTERNS):
+            continue
+        if re.search(r"(?is)\b(?:gemini|groq|openrouter)\b.{0,40}\bhttp\s*[45]\d\d\b", line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def _looks_broken(text: str) -> bool:
-    v = (text or "").strip()
-    if not v or len(v) < 8:
+    value = (text or "").strip()
+    if not value or len(value) < 8:
         return True
-    if re.match(r"(?is)^(?:user\s+safety\s*:|safety\s*(?:classification)?\s*:|classification\s*:)", v):
+    if re.match(r"(?is)^(?:user\s+safety\s*:|safety\s*(?:classification)?\s*:\s*(?:safe|unsafe)\b|classification\s*:)", value):
         return True
+    if re.match(r"(?is)^\s*(?:live[- ]data note|output check|intent detected|reference excerpts|reliability rules|system prompt)\s*:", value):
+        return True
+    for marker in ("**", "__", "```"):
+        if value.count(marker) % 2:
+            return True
     return False
 
-def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> str:
+
+# Backwards-compatible name used by older tests/callers.
+_looks_like_broken_answer = _looks_broken
+
+def _dedupe_models(models: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for model in models:
+        model = str(model or "").strip()
+        if model and model not in seen:
+            seen.add(model)
+            out.append(model)
+    return out
+
+
+def _gemini_model_order(vision: bool = False) -> list[str]:
+    models = [GEMINI_VISION_MODEL or GEMINI_MODEL, GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]
+    return _dedupe_models(models)
+
+
+def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> tuple[str, str]:
     if not GOOGLE_API_KEY:
         raise RuntimeError("GOOGLE_API_KEY not configured")
     system_parts = [m["content"] for m in messages if m["role"] == "system"]
@@ -866,117 +932,187 @@ def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: fl
     }
     if system_parts:
         payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
-    url = f"{GEMINI_BASE_URL}/{GEMINI_MODEL}:generateContent?key={GOOGLE_API_KEY}"
-    for attempt in range(2):
-        try:
-            resp = requests.post(url, json=payload, timeout=(5, GEMINI_TIMEOUT_SECONDS))
-        except requests.RequestException as exc:
-            raise RuntimeError("Gemini network error") from exc
-        if resp.status_code >= 400:
-            if resp.status_code in {429, 500, 502, 503} and attempt == 0:
-                time.sleep(0.5)
-                continue
-            raise RuntimeError(f"Gemini HTTP {resp.status_code}")
-        try:
-            candidate = resp.json()["candidates"][0]
-            text = candidate["content"]["parts"][0]["text"]
-            if candidate.get("finishReason") == "MAX_TOKENS":
-                raise IncompleteModelAnswer("Gemini MAX_TOKENS")
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("Gemini unexpected response") from exc
-        if not text or not text.strip():
-            raise RuntimeError("Gemini empty answer")
-        return text.strip()
-    raise RuntimeError("Gemini failed after retries")
 
-def _groq_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> str:
+    last_error = "Gemini request failed"
+    for model in _gemini_model_order():
+        url = f"{GEMINI_BASE_URL}/{model}:generateContent?key={GOOGLE_API_KEY}"
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, json=payload, timeout=(5, GEMINI_TIMEOUT_SECONDS))
+            except requests.RequestException as exc:
+                last_error = f"Gemini network error ({type(exc).__name__})"
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                break
+
+            if resp.status_code in {404, 400}:
+                # Retired/renamed model: try the next configured model.
+                try:
+                    detail = resp.json().get("error", {}).get("message", "")[:180]
+                except (ValueError, AttributeError):
+                    detail = resp.text[:180]
+                last_error = f"Gemini {model} HTTP {resp.status_code}: {detail}"
+                logger.warning("%s", last_error)
+                break
+
+            if resp.status_code >= 400:
+                last_error = f"Gemini {model} HTTP {resp.status_code}"
+                if resp.status_code in {408, 425, 429, 500, 502, 503, 504} and attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                break
+
+            try:
+                candidate = resp.json()["candidates"][0]
+                parts = (candidate.get("content") or {}).get("parts") or []
+                text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+                if candidate.get("finishReason") == "MAX_TOKENS":
+                    raise IncompleteModelAnswer("Gemini MAX_TOKENS")
+            except (KeyError, IndexError, TypeError) as exc:
+                last_error = f"Gemini {model} returned an unexpected response"
+                break
+
+            if not text or not text.strip():
+                last_error = f"Gemini {model} returned an empty answer"
+                break
+            return text.strip(), model
+
+    raise RuntimeError(last_error)
+
+def _groq_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> tuple[str, str]:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY not configured")
-    for attempt in range(2):
-        try:
-            resp = requests.post(
-                f"{GROQ_BASE_URL}/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                json={"model": GROQ_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens},
-                timeout=(5, GROQ_TIMEOUT_SECONDS),
-            )
-        except requests.RequestException as exc:
-            raise RuntimeError("Groq network error") from exc
-        if resp.status_code >= 400:
-            if resp.status_code in {429, 500, 502, 503} and attempt == 0:
-                time.sleep(0.5)
-                continue
-            raise RuntimeError(f"Groq HTTP {resp.status_code}")
-        try:
-            choice = resp.json()["choices"][0]
-            text = choice["message"]["content"]
-            if choice.get("finish_reason") == "length":
-                raise IncompleteModelAnswer("Groq length limit")
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("Groq unexpected response") from exc
-        if not text or not text.strip():
-            raise RuntimeError("Groq empty answer")
-        return text.strip()
-    raise RuntimeError("Groq failed after retries")
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    last_error = "Groq request failed"
+    for model in _dedupe_models([GROQ_MODEL, *GROQ_FALLBACK_MODELS]):
+        payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    f"{GROQ_BASE_URL}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=(5, GROQ_TIMEOUT_SECONDS),
+                )
+            except requests.RequestException as exc:
+                last_error = f"Groq network error ({type(exc).__name__})"
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                break
 
-def _openrouter_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> str:
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json().get("error", {}).get("message", "")[:180]
+                except (ValueError, AttributeError):
+                    detail = resp.text[:180]
+                last_error = f"Groq {model} HTTP {resp.status_code}: {detail}"
+                logger.warning("%s", last_error)
+                if resp.status_code in {408, 425, 429, 500, 502, 503, 504} and attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                # Decommissioned/invalid model: try the next one. Auth errors stop.
+                if resp.status_code == 401:
+                    raise RuntimeError(last_error)
+                break
+
+            try:
+                choice = resp.json()["choices"][0]
+                text = choice["message"]["content"]
+                if choice.get("finish_reason") == "length":
+                    raise IncompleteModelAnswer("Groq length limit")
+            except (KeyError, IndexError, TypeError) as exc:
+                last_error = f"Groq {model} returned an unexpected response"
+                break
+
+            if not text or not text.strip():
+                last_error = f"Groq {model} returned an empty answer"
+                break
+            return text.strip(), model
+
+    raise RuntimeError(last_error)
+
+def _openrouter_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> tuple[str, str]:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY not configured")
-    for attempt in range(2):
-        try:
-            resp = requests.post(
-                f"{OPENROUTER_BASE_URL}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                    "Content-Type": "application/json",
-                    "X-OpenRouter-Title": OPENROUTER_SITE_NAME,
-                },
-                json={"model": OPENROUTER_MODEL, "messages": messages,
-                      "temperature": temperature, "max_tokens": max_tokens},
-                timeout=(5, OPENROUTER_TIMEOUT_SECONDS),
-            )
-        except requests.RequestException as exc:
-            raise RuntimeError("OpenRouter network error") from exc
-        if resp.status_code >= 400:
-            if resp.status_code in {429, 500, 502, 503} and attempt == 0:
-                time.sleep(1.0)
-                continue
-            raise RuntimeError(f"OpenRouter HTTP {resp.status_code}")
-        try:
-            choice = resp.json()["choices"][0]
-            text = choice["message"]["content"]
-            if choice.get("finish_reason") in {"length", "max_tokens"}:
-                raise IncompleteModelAnswer("OpenRouter length limit")
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("OpenRouter unexpected response") from exc
-        if not text or not text.strip():
-            raise RuntimeError("OpenRouter empty answer")
-        return text.strip()
-    raise RuntimeError("OpenRouter failed after retries")
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "X-OpenRouter-Title": OPENROUTER_SITE_NAME,
+    }
+    last_error = "OpenRouter request failed"
+    for model in _dedupe_models([OPENROUTER_MODEL, *OPENROUTER_FALLBACK_MODELS]):
+        payload = {"model": model, "messages": messages,
+                   "temperature": temperature, "max_tokens": max_tokens}
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    f"{OPENROUTER_BASE_URL}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=(5, OPENROUTER_TIMEOUT_SECONDS),
+                )
+            except requests.RequestException as exc:
+                last_error = f"OpenRouter network error ({type(exc).__name__})"
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                break
+
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json().get("error", {}).get("message", "")[:180]
+                except (ValueError, AttributeError):
+                    detail = resp.text[:180]
+                last_error = f"OpenRouter {model} HTTP {resp.status_code}: {detail}"
+                logger.warning("%s", last_error)
+                if resp.status_code in {408, 425, 429, 500, 502, 503, 504} and attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                if resp.status_code == 401:
+                    raise RuntimeError(last_error)
+                break
+
+            try:
+                choice = resp.json()["choices"][0]
+                text = choice["message"]["content"]
+                if choice.get("finish_reason") in {"length", "max_tokens"}:
+                    raise IncompleteModelAnswer("OpenRouter length limit")
+            except (KeyError, IndexError, TypeError) as exc:
+                last_error = f"OpenRouter {model} returned an unexpected response"
+                break
+
+            if not text or not text.strip():
+                last_error = f"OpenRouter {model} returned an empty answer"
+                break
+            return text.strip(), model
+
+    raise RuntimeError(last_error)
 
 def _call_llm(messages: list[dict], max_tokens: int = 700) -> tuple[str, str]:
     """Try Gemini → Groq → OpenRouter. Returns (answer, model_name)."""
     if GOOGLE_API_KEY:
         try:
-            return _gemini_chat(messages, max_tokens=max_tokens), GEMINI_MODEL
+            return _gemini_chat(messages, max_tokens=max_tokens)
         except IncompleteModelAnswer:
-            return _gemini_chat(messages, max_tokens=max_tokens + 300), GEMINI_MODEL
+            return _gemini_chat(messages, max_tokens=max_tokens + 300)
         except RuntimeError as exc:
             logger.warning("Gemini failed: %s", str(exc)[:200])
 
     if GROQ_API_KEY:
         try:
-            return _groq_chat(messages, max_tokens=max_tokens), GROQ_MODEL
+            return _groq_chat(messages, max_tokens=max_tokens)
         except IncompleteModelAnswer:
-            return _groq_chat(messages, max_tokens=max_tokens + 300), GROQ_MODEL
+            return _groq_chat(messages, max_tokens=max_tokens + 300)
         except RuntimeError as exc:
             logger.warning("Groq failed: %s", str(exc)[:200])
 
     if OPENROUTER_API_KEY:
         try:
-            return _openrouter_chat(messages, max_tokens=max_tokens), OPENROUTER_MODEL
+            return _openrouter_chat(messages, max_tokens=max_tokens)
         except IncompleteModelAnswer:
-            return _openrouter_chat(messages, max_tokens=max_tokens + 300), OPENROUTER_MODEL
+            return _openrouter_chat(messages, max_tokens=max_tokens + 300)
         except RuntimeError as exc:
             logger.warning("OpenRouter failed: %s", str(exc)[:200])
 
@@ -1073,7 +1209,8 @@ RESPONSE STYLE:
 - Write like a trusted local agriculture officer — respectful, plain, practical.
 - Use **bold** for key labels. Numbered steps for procedures. Bullets for options.
 - Keep answers to 3–6 sentences unless detail is requested.
-- Ask at most one or two direct follow-up questions.
+- After your answer, ask at most ONE short, natural follow-up question about one detail, and only if it would genuinely improve your advice. Never list multiple questions or offer a menu of questions.
+- Never use internal labels such as "LIVE DATA NOTE", "OUTPUT CHECK", "INTENT", or "REFERENCE KNOWLEDGE" in the answer.
 - Never expose raw knowledge-file text in your answer.
 
 FARMER PROFILE:
@@ -1120,7 +1257,7 @@ def _safe_history(value: Any) -> list[dict[str, str]]:
             clean.append({"role": role, "content": content[:4000]})
     return clean
 
-def _local_fallback(language_code: str, live_context: str = "") -> str:
+def _local_fallback(language_code: str, live_context: str = "", sources: list[Any] | None = None) -> str:
     if live_context:
         return (
             "AI service is temporarily unavailable, but here is the live data retrieved:\n\n"
@@ -1253,6 +1390,7 @@ def chat():
         _save_session(session)
 
         answer, used_model = _call_llm(messages)
+        answer = _sanitize_answer(answer)
         if _looks_broken(answer):
             raise RuntimeError("LLM returned broken answer")
 
@@ -1318,6 +1456,7 @@ def chat_stream():
             # Gemini doesn't support SSE natively through our wrapper, so we call
             # the normal endpoint and simulate streaming by word-chunking the response.
             answer, used_model = _call_llm(messages)
+            answer = _sanitize_answer(answer)
             if _looks_broken(answer):
                 raise RuntimeError("Broken answer")
 
@@ -1423,43 +1562,60 @@ def ingest_status():
 @app.post("/api/analyze-image")
 def analyze_image():
     """
-    Farmer uploads a base64 crop image (or multipart file).
+    Farmer uploads a crop image (multipart field 'image' or 'file', or base64 JSON).
     Uses Gemini Vision to analyze symptoms and return advice.
     """
     if not GOOGLE_API_KEY:
         return jsonify({"success": False, "error": "Image analysis requires GOOGLE_API_KEY (Gemini Vision)."}), 503
 
     data = request.get_json(silent=True) or {}
-    language_code = normalize_language(data.get("language", "en"))
+    language_code = normalize_language(
+        data.get("language") or request.form.get("language") or "en"
+    )
     language_name = LANGUAGES[language_code]
-    additional_context = str(data.get("context") or data.get("message") or "").strip()[:500]
+    additional_context = str(
+        data.get("context")
+        or data.get("message")
+        or request.form.get("question")
+        or request.form.get("context")
+        or ""
+    ).strip()[:500]
 
-    # Accept base64 from JSON or file from multipart
+    # Accept base64 from JSON or a file from multipart (our UI sends 'image').
     image_b64 = ""
     media_type = "image/jpeg"
 
-    if "image" in data:
-        raw = str(data["image"])
-        if raw.startswith("data:"):
-            header, raw = raw.split(",", 1)
+    upload = request.files.get("image") or request.files.get("file")
+    if "image" in data and isinstance(data.get("image"), str):
+        raw_image = str(data["image"])
+        if raw_image.startswith("data:"):
+            header, raw_image = raw_image.split(",", 1)
             mt = re.search(r"data:([^;]+);", header)
             if mt:
                 media_type = mt.group(1)
-        image_b64 = raw
-    elif "file" in request.files:
-        f = request.files["file"]
-        file_bytes = f.read(5 * 1024 * 1024)  # max 5 MB
+        image_b64 = raw_image
+    elif upload is not None:
+        file_bytes = upload.read(8 * 1024 * 1024 + 1)
+        if len(file_bytes) > 8 * 1024 * 1024:
+            return jsonify({"success": False, "error": "Image is too large (max 8 MB)."}), 413
+        if not file_bytes:
+            return jsonify({"success": False, "error": "Empty image data."}), 400
         image_b64 = base64.b64encode(file_bytes).decode()
-        ext = Path(f.filename or "x.jpg").suffix.lower()
-        media_type = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
-                      "webp": "image/webp", "gif": "image/gif"}.get(ext.lstrip("."), "image/jpeg")
+        ext = Path(upload.filename or "x.jpg").suffix.lower()
+        media_type = {
+            "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+            "webp": "image/webp", "gif": "image/gif",
+        }.get(ext.lstrip("."), "")
+        if not media_type:
+            guess = str(upload.mimetype or "")
+            media_type = guess if guess in {"image/jpeg", "image/png", "image/webp", "image/gif"} else "image/jpeg"
     else:
-        return jsonify({"success": False, "error": "Send 'image' (base64) in JSON or 'file' in multipart."}), 400
+        return jsonify({"success": False, "error": "Send 'image' in JSON or multipart."}), 400
 
     if not image_b64:
         return jsonify({"success": False, "error": "Empty image data."}), 400
 
-    system_prompt = (
+    prompt = (
         f"You are Krishi.ai, an agricultural expert assistant for Indian farmers. "
         f"Respond in {language_name}. "
         "Analyze this crop image carefully. Identify: (1) crop type if visible, "
@@ -1467,40 +1623,87 @@ def analyze_image():
         "(3) likely cause — disease, pest, nutrient deficiency, environmental stress, "
         "(4) recommended action — confirmation steps, treatment options, when to consult a KVK. "
         "Be specific but cautious — recommend expert confirmation for serious issues. "
-        "Do not invent product names or doses without knowing the exact pathogen."
+        "Do not invent product names or doses without knowing the exact pathogen. "
+        "Write in plain farmer-friendly language. Do not use headings or labels. "
+        "End with at most ONE short natural follow-up question about one detail if it would help."
     )
-    user_content: list[dict[str, Any]] = [
-        {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{image_b64}"}},
-    ]
     if additional_context:
-        user_content.append({"type": "text", "text": f"Additional context: {additional_context}"})
-    else:
-        user_content.append({"type": "text", "text": "Please analyze this crop image and provide farming advice."})
+        prompt += f"\n\nFarmer's note: {additional_context}"
 
-    # Gemini Vision via REST
     payload = {
         "contents": [{
             "role": "user",
             "parts": [
-                {"inline_data": {"mime_type": media_type, "data": image_b64}},
-                {"text": user_content[-1]["text"]},
+                {"inlineData": {"mimeType": media_type, "data": image_b64}},
+                {"text": "Please analyze this crop image and give practical farming advice."},
             ],
         }],
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+        "systemInstruction": {"parts": [{"text": prompt}]},
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900},
     }
-    try:
-        resp = requests.post(
-            f"{GEMINI_BASE_URL}/{GEMINI_MODEL}:generateContent?key={GOOGLE_API_KEY}",
-            json=payload,
-            timeout=(5, 20),
-        )
-        resp.raise_for_status()
-        analysis = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        return jsonify({"success": True, "response": analysis, "language": language_code})
-    except Exception as exc:
-        logger.warning("Image analysis failed: %s", exc)
-        return jsonify({"success": False, "error": "Image analysis failed. Try again or describe the symptoms in text."}), 503
+
+    last_error = "Image analysis failed"
+    bad_image = False
+    for model in _gemini_model_order(vision=True):
+        url = f"{GEMINI_BASE_URL}/{model}:generateContent?key={GOOGLE_API_KEY}"
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, json=payload, timeout=(5, 25))
+            except requests.RequestException as exc:
+                last_error = f"Gemini vision network error ({type(exc).__name__})"
+                if attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                break
+
+            if resp.status_code in {404, 400}:
+                try:
+                    detail = resp.json().get("error", {}).get("message", "")[:200]
+                except (ValueError, AttributeError):
+                    detail = resp.text[:200]
+                if resp.status_code == 400 and "image" in detail.lower():
+                    bad_image = True
+                last_error = f"Gemini {model} HTTP {resp.status_code}: {detail}"
+                logger.warning("%s", last_error)
+                break
+
+            if resp.status_code >= 400:
+                last_error = f"Gemini {model} HTTP {resp.status_code}"
+                if resp.status_code in {408, 425, 429, 500, 502, 503, 504} and attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                break
+
+            try:
+                candidate = resp.json()["candidates"][0]
+                parts = (candidate.get("content") or {}).get("parts") or []
+                analysis = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+            except (KeyError, IndexError, TypeError, ValueError):
+                last_error = f"Gemini {model} returned an unexpected response"
+                break
+
+            analysis = _sanitize_answer(analysis)
+            if not analysis:
+                last_error = f"Gemini {model} returned an empty answer"
+                break
+            return jsonify({
+                "success": True,
+                "analysis": analysis,
+                "response": analysis,
+                "language": language_code,
+                "model": model,
+            })
+
+    logger.warning("Image analysis failed (mime=%s): %s", media_type, last_error[:200])
+    if bad_image:
+        return jsonify({
+            "success": False,
+            "error": "That image could not be read. Please take a clear JPG, PNG, or WebP photo and try again.",
+        }), 422
+    return jsonify({
+        "success": False,
+        "error": "Image analysis is temporarily unavailable. Please try again, or describe the symptoms in text.",
+    }), 503
 
 
 @app.post("/translate")

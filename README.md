@@ -1,369 +1,216 @@
- <div align="center">
+<div align="center">
 
-  <img src="assets/krishi-farming-hero.gif" alt="Krishi.ai - Indian farming at sunrise" width="100%"/>
+<img src="assets/krishi-logo.svg" alt="Krishi.ai logo" width="84" />
 
-  # 🌾 Krishi.ai
+# Krishi.ai
 
-  **Your AI-Powered Farming Companion**
+**A farming companion that answers in the farmer's own language.**
 
-  *Smarter farming decisions through multilingual AI, intelligent retrieval, and real-time agricultural insights.*
+Krishi.ai turns a question, a crop photo, or a PDF into practical agricultural guidance — grounded in local knowledge, live weather and mandi data, and a careful multi-model AI pipeline.
+It is built for Indian farmers first: 13 languages, low-bandwidth pages, voice input, and answers written the way a good agriculture officer would explain them.
 
-  ![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
-  ![Flask](https://img.shields.io/badge/Flask-000000?style=for-the-badge&logo=flask&logoColor=white)
-  ![FAISS](https://img.shields.io/badge/FAISS-00599C?style=for-the-badge)
-  ![AI](https://img.shields.io/badge/Generative_AI-8A2BE2?style=for-the-badge)
-  ![Languages](https://img.shields.io/badge/13_Languages-228B22?style=for-the-badge)
+<br/>
+
+[![Live app](https://img.shields.io/badge/Live-krishi--ai--b358.onrender.com-2f6b45?style=flat-square&logo=render&logoColor=white)](https://krishi-ai-b358.onrender.com/)
+[![Python](https://img.shields.io/badge/Python-3.10+-2f6b45?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![Flask](https://img.shields.io/badge/Flask-3.x-2f6b45?style=flat-square&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
 
 </div>
 
+![Krishi.ai home screen](assets/home-screen.jpg)
+
 ---
 
-## 🌱 About Krishi.ai
+## Why this exists
 
-**Krishi.ai** is a multilingual, multimodal AI farming assistant designed to make agricultural knowledge more accessible to Indian farmers.
+Most farming advice online is scattered, English-first, and written for people who already know the jargon. Krishi.ai flips that: the farmer asks in Marathi, Haryanvi, Bengali or any of 13 languages, attaches a photo of a damaged leaf, and gets a short answer with a next step — not a research paper.
 
-Instead of relying on simple keyword-based chatbot responses, Krishi.ai combines semantic search, Retrieval-Augmented Generation (RAG), conversational context, and multiple LLM providers to deliver relevant farming guidance.
+The project is deliberately small enough to run on a free tier: no GPU, no vector database requirement, no heavy ML stack. When semantic retrieval is available it uses it; when it isn't, it falls back to a fast lexical retriever and keeps working.
 
-Farmers can ask questions in their preferred language, upload crop images for visual analysis, explore weather conditions, retrieve mandi prices, and receive contextual agricultural recommendations through a single conversational interface.
+---
 
-## ✨ Key Features
+## A look at the chat
 
-| Feature | Description |
-|---|---|
-| 🌍 Multilingual AI | Supports 13 Indian and international languages. |
-| 🧠 Semantic RAG | FAISS-powered vector retrieval with MiniLM embeddings. |
-| 💬 Contextual Conversations | History-aware query rewriting and conversation summarization. |
-| 🌿 Crop Image Analysis | Gemini Vision-powered crop symptom and damage analysis. |
-| 🌦️ Weather Insights | Location-based 3-day forecasts using Open-Meteo. |
-| 📊 Mandi Prices | Agricultural market prices through data.gov.in/AGMARKNET when configured. |
-| 📄 Dynamic Knowledge Base | Upload PDF, TXT, MD, RST, and CSV documents without restarting the application. |
-| 🔄 Multi-LLM Fallback | Automatic provider fallback across Gemini, Groq, and OpenRouter. |
-| 🧑‍🌾 Farmer Profiles | Maintains crop, location, soil, and irrigation information. |
-| ⚡ SSE Responses | Server-Sent Events endpoint for incremental response delivery. |
-| 💾 Persistent Storage | SQLite-backed profiles, session metadata, and conversation summaries. |
+![Krishi.ai chat screen](assets/chat-screen.jpg)
 
-## 🌍 Supported Languages
+---
 
-Krishi.ai currently supports 13 languages:
+## How the AI actually works (in plain words)
 
-| Language | Language Code |
-|---|---|
-| English | `en` |
-| Hindi | `hi` |
-| Marathi | `mr` |
-| Kannada | `kn` |
-| Tamil | `ta` |
-| Telugu | `te` |
-| Malayalam | `ml` |
-| Gujarati | `gu` |
-| Punjabi | `pa` |
-| Bhojpuri | `bho` |
-| Konkani | `kok` |
-| Haryanvi | `ha` |
-| Bengali | `bn` |
+A farmer's question does not go straight to a language model. It passes through a small pipeline that makes the answer relevant and safe.
 
-Responses are generated in the selected language to make agricultural guidance easier to understand.
-
-## 🧠 How It Works
-
-Krishi.ai uses a context-aware processing pipeline to understand farmer queries and generate relevant responses.
+1. **The question arrives** — typed, spoken, or attached to a photo/PDF. The UI sends the message, the chosen language, and the recent conversation.
+2. **Context is assembled** — Krishi.ai pulls out the farmer's crop, district, soil and irrigation details from the conversation, compresses older turns into a short summary, and rewrites vague follow-ups ("what about that?" → "what fertilizer for tomato at flowering stage in Kolhapur?").
+3. **Knowledge is retrieved** — the rewritten question is matched against the local `knowledge/` files and any uploaded documents. Relevant chunks are selected, not the whole library. On a full install this uses FAISS + MiniLM embeddings; on the free tier it falls back to lexical scoring.
+4. **Live data is added when needed** — weather questions call Open-Meteo; price questions call data.gov.in/AGMARKNET when keys are configured. If the data isn't available, the model is told not to guess.
+5. **The prompt is built** — language, farmer profile, retrieved excerpts, live data, and reliability rules are combined. The rules explicitly forbid inventing prices, weather, yields, scheme status, or pesticide doses.
+6. **The model answers** — Gemini is tried first. If it is rate-limited or a model has been retired, Krishi.ai moves to Groq, then OpenRouter. Each provider also has its own ordered model fallback list, so a dead model name no longer takes the app down.
+7. **The answer comes back** — cleaned of internal notes, streamed into the chat, and saved with the session in SQLite.
 
 ```mermaid
-flowchart TD
-    A["👨‍🌾 Farmer Query"] --> B["Language Selection & Intent Detection"]
-    B --> C["Farmer Profile & Conversation Context"]
-    C --> D["History-Aware Query Rewriting"]
-    D --> E["FAISS + MiniLM Semantic Retrieval"]
-    E --> F["Weather / Mandi Data Integration"]
-    F --> G["LLM Provider Selection"]
-    G --> H["Gemini"]
-    H --> I["Groq Fallback"]
-    I --> J["OpenRouter Fallback"]
-    G --> K["Context-Aware AI Response"]
+flowchart LR
+    A[Farmer] --> B[Single-file web UI]
+    B --> C[Flask API]
+    C --> D[Profile and history context]
+    D --> E[Knowledge retrieval]
+    D --> F[Weather and mandi data]
+    E --> G[Prompt builder]
+    F --> G
+    G --> H[Gemini]
+    H -->|quota or retired model| I[Groq]
+    I -->|unavailable| J[OpenRouter]
+    H --> K[Answer]
+    I --> K
     J --> K
-    K --> L["🌱 Farmer-Facing Response"]
-    L --> M["SQLite Session Updates"]
+    K --> L[Streamed reply]
+    K --> M[(SQLite session)]
 ```
 
-**Note:** The actual provider cascade is Gemini → Groq → OpenRouter. The diagram illustrates this fallback sequence.
+### RAG without the jargon
 
-## 🔬 Technical Highlights
+Think of the knowledge folder as a shelf of trusted notes. Instead of handing the whole shelf to the model, Krishi.ai finds the few pages that match the farmer's question and places only those next to the question.
 
-### 1. Retrieval-Augmented Generation (RAG)
+- The question is rewritten first, so a short follow-up still retrieves the right pages.
+- Chunks are ranked, and weak matches are dropped by a confidence threshold.
+- The model is told to use the excerpts as background, never to copy them verbatim.
+- If retrieval fails, the app still answers, but it does not pretend the retrieved text was the answer.
 
-Krishi.ai uses semantic retrieval instead of relying only on keyword matching.
+This is why the same model can answer "my tomato leaves have yellow spots" and "what is the wheat irrigation schedule" without mixing the two.
 
-- Converts agricultural documents into text chunks.
-- Generates embeddings using `all-MiniLM-L6-v2`.
-- Stores normalized embeddings in a FAISS vector index.
-- Retrieves relevant chunks using cosine similarity.
-- Applies a configurable confidence threshold to filter weak matches.
-- Falls back to lexical retrieval when semantic dependencies are unavailable.
+---
 
-### 2. Context-Aware Conversations
+## What it can do
 
-The application maintains conversational continuity through:
-
-- History-aware query rewriting for short or ambiguous follow-up questions.
-- Farmer profile extraction from conversation messages.
-- Conversation summarization after a configurable number of turns.
-- SQLite-based persistent session metadata.
-- Contextual follow-up suggestions based on detected intent.
-
-### 3. Multimodal Crop Analysis
-
-Farmers can upload crop photographs for visual analysis using Gemini Vision.
-
-The system examines visible symptoms such as:
-
-- Leaf discoloration and spots.
-- Pest damage and lesions.
-- Wilting and unusual textures.
-- Potential nutrient deficiencies or environmental stress.
-
-It then generates possible explanations and practical next steps in the selected language.
-
-### 4. Live Agricultural Data
-
-**Weather:** Uses Open-Meteo geocoding and forecast APIs to retrieve location-based weather information and a 3-day forecast.
-
-**Mandi Prices:** Integrates the data.gov.in agricultural market API to retrieve commodity prices, including minimum, maximum, and modal prices, when API credentials are configured.
-
-### 5. Intelligent LLM Fallback
-
-Krishi.ai uses a multi-provider architecture to improve service availability.
-
-| Priority | Provider | Purpose |
-|---|---|---|
-| 1 | Google Gemini | Primary LLM provider |
-| 2 | Groq | Automatic fallback |
-| 3 | OpenRouter | Secondary fallback |
-
-Provider credentials and model configurations are managed through environment variables rather than hardcoded API keys.
-
-## 🛠️ Technology Stack
-
-| Category | Technologies |
+| | |
 |---|---|
-| Language | Python |
-| Backend | Flask, REST APIs |
-| AI & LLMs | Gemini, Groq, OpenRouter |
-| Embeddings | Sentence Transformers, MiniLM |
-| Vector Database | FAISS |
-| Multimodal AI | Gemini Vision |
-| Data Processing | NumPy, PDFMiner, PyPDF |
-| Database | SQLite |
-| External APIs | Open-Meteo, data.gov.in |
-| Configuration | Python-dotenv |
+| **13 languages** | English, Hindi, Marathi, Kannada, Tamil, Telugu, Malayalam, Gujarati, Punjabi, Bhojpuri, Konkani, Haryanvi, Bengali |
+| **Ask with a photo** | Gemini Vision reads visible symptoms and returns cautious, practical advice |
+| **Upload knowledge** | PDF, TXT, MD, RST and CSV files are indexed at runtime and survive restarts |
+| **Weather** | Location-aware current conditions and a 3-day Open-Meteo forecast |
+| **Mandi prices** | Live data.gov.in/AGMARKNET lookup when credentials are configured |
+| **Voice** | Browser speech recognition with a live-listening state |
+| **Saved chats** | Local chat history plus SQLite session metadata |
+| **Streaming** | Server-Sent Events so the reply appears while it is being prepared |
+| **Provider fallback** | Gemini → Groq → OpenRouter, with per-provider model fallbacks |
+| **Free-tier friendly** | Lexical RAG fallback, no mandatory FAISS, no GPU |
 
-## 🚀 Getting Started
+---
 
-### Prerequisites
+## Under the hood
 
-- Python 3.10 or later.
-- Git.
-- API credentials for the LLM providers you intend to use.
-
-### 1. Clone the Repository
-
-```bash
-git clone https://github.com/vrbeirer/Krishi.ai.git
-cd Krishi.ai
+```text
+krishi_ai/
+├── app.py                  # Flask app, retrieval, providers, sessions, routes
+├── templates/
+│   └── krishi.html         # The whole frontend in one self-contained file
+├── knowledge/              # Trusted agricultural notes and reference files
+├── assets/                 # Logo, home/chat screenshots, README media
+├── data/                   # SQLite database, uploads, runtime state
+├── tests/                  # API and frontend contract tests
+├── requirements.txt
+├── Procfile                # gunicorn app:app
+└── render.yaml is not used; the Render service is configured in the dashboard
 ```
 
-### 2. Create a Virtual Environment
+**Backend** — Flask serves the page and exposes JSON + SSE endpoints. `app.py` owns retrieval, prompt construction, provider calls, SQLite sessions, uploads and image analysis.
+
+**Frontend** — a single `krishi.html` file with no build step: vanilla JS, inline CSS, embedded fonts and a pre-rendered home page. It talks to the backend over `/chat/stream`, `/api/ingest` and `/api/analyze-image`.
+
+**Storage** — SQLite keeps farmer profiles, session summaries, turn counts and ingested-file records. Chat transcripts live in the browser so the server stays light.
+
+**Providers** — every provider has a retry path. Gemini retries transient 429/5xx errors, moves to the next model on a 404/400 retirement error, and only then hands over to Groq. The same pattern repeats for Groq and OpenRouter.
+
+---
+
+## API endpoints
+
+| Method | Endpoint | What it does |
+|---|---|---|
+| GET | `/` | Serves the app |
+| POST | `/chat` | One-shot JSON reply |
+| POST | `/chat/stream` | SSE reply (`chunk` → `done`) |
+| POST | `/translate` | Translates a suggestion into the chosen language |
+| POST | `/api/ingest` | Uploads and indexes a document |
+| GET | `/api/ingest/status` | Retrieval mode, chunk count, sources |
+| POST | `/api/analyze-image` | Crop-photo analysis |
+| POST | `/api/profile` | Saves crop, district, soil, irrigation details |
+| GET | `/api/profile/<session_id>` | Reads the saved profile |
+| GET | `/api/suggest/<session_id>` | Contextual follow-up suggestions |
+| GET | `/health` | Service, provider and retrieval status |
+
+Example:
 
 ```bash
-python -m venv venv
+curl -X POST https://krishi-ai-b358.onrender.com/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message":"When should I irrigate wheat?","language":"en","history":[]}'
 ```
 
-Activate it:
+---
 
-**Windows**
-```bash
-venv\Scripts\activate
-```
-
-**Linux / macOS**
-```bash
-source venv/bin/activate
-```
-
-### 3. Install Dependencies
+## Run it locally
 
 ```bash
-pip install Flask python-dotenv requests numpy faiss-cpu sentence-transformers pdfminer.six pypdf flask-cors
+git clone https://github.com/vrbeirer/krishi_ai.git
+cd krishi_ai
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 4. Configure Environment Variables
-
-Create a `.env` file in the project root.
+Create `.env` from `.env.example` and add at least one provider key:
 
 ```env
-# Google Gemini
-GOOGLE_API_KEY=your_gemini_api_key
-GEMINI_MODEL=gemini-1.5-flash
+GOOGLE_API_KEY=...
+GEMINI_MODEL=gemini-3.5-flash
+GEMINI_FALLBACK_MODELS=gemini-flash-latest,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3-flash-preview
 
-# Groq
-GROQ_API_KEY=your_groq_api_key
-GROQ_MODEL=llama-3.1-8b-instant
-
-# OpenRouter
-OPENROUTER_API_KEY=your_openrouter_api_key
-OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
-
-# Agricultural Market Data (Optional)
-DATA_GOV_IN_API_KEY=
-DATA_GOV_IN_RESOURCE_ID=
-
-# Application Configuration
-KRISHI_KNOWLEDGE_DIR=knowledge
-KRISHI_DATA_DIR=data
-RAG_TOP_K=5
-RAG_SCORE_THRESHOLD=0.25
-MAX_HISTORY_MESSAGES=8
-RATE_LIMIT_PER_MIN=20
+GROQ_API_KEY=...
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_FALLBACK_MODELS=openai/gpt-oss-20b,llama-3.1-8b-instant
 ```
 
-Keep your API credentials private. Never commit your `.env` file to GitHub.
-
-### 5. Run the Application
+Then:
 
 ```bash
 python app.py
+# open http://127.0.0.1:5000
 ```
 
-Open your browser:
+Check `http://127.0.0.1:5000/health` for the active provider chain, retrieval mode and knowledge size.
 
-```text
-http://localhost:5000
-```
+---
 
-## 🔌 API Endpoints
+## Deploy on Render
 
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | `/` | Main application interface |
-| POST | `/chat` | Process farmer queries |
-| POST | `/chat/stream` | SSE response endpoint |
-| POST | `/translate` | Translate suggestions |
-| POST | `/api/ingest` | Upload knowledge documents |
-| GET | `/api/ingest/status` | Check knowledge base status |
-| POST | `/api/analyze-image` | Analyze crop photographs |
-| POST | `/api/profile` | Update farmer profile |
-| GET | `/api/profile/<session_id>` | Retrieve farmer profile |
-| GET | `/api/suggest/<session_id>` | Retrieve contextual suggestions |
-| GET | `/health` | Application health check |
-| GET | `/api/health` | Detailed backend status |
+The live service is a Render web service connected to this repository.
 
-### Example: Chat API
+- **Build command:** `pip install -r requirements.txt`
+- **Start command:** `gunicorn app:app`
+- **Root directory:** repository root
+- **Environment variables:** the same keys as `.env` (`GOOGLE_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`, `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_FALLBACK_MODELS`, optional OpenRouter and `DATA_GOV_IN_*`).
 
-**Request**
+The free instance sleeps after inactivity, so the first request after a pause can take 30–60 seconds to wake. Uploads are capped by `MAX_UPLOAD_MB` (20 MB by default) and image analysis by an 8 MB limit.
 
-```http
-POST /chat
-Content-Type: application/json
-```
+---
 
-```json
-{
-  "message": "How can I control pests in my tomato crop?",
-  "language": "en",
-  "history": [],
-  "session_id": "farmer-session-001"
-}
-```
+## Known limits
 
-**Response**
-
-```json
-{
-  "success": true,
-  "response": "Here is some guidance for your tomato crop...",
-  "suggestions": [],
-  "sources": [],
-  "session_id": "farmer-session-001",
-  "intent": "pest_disease",
-  "has_live_data": false,
-  "fallback": false
-}
-```
-
-## 📂 Project Structure
-
-```text
-Krishi.ai/
-│
-├── app.py                  # Flask backend and AI orchestration
-├── templates/
-│   └── krishi.html         # Main application interface
-│
-├── knowledge/              # Agricultural knowledge documents
-│
-├── data/                   # Runtime SQLite database and uploads
-│   ├── krishi.db
-│   └── uploads/
-│
-├── assets/
-│   └── krishi-farming-hero.gif
-│
-├── .env                    # Private API credentials
-├── .gitignore
-└── README.md
-```
-
-## 🔐 Security & Reliability
-
-- API keys are loaded from environment variables.
-- File uploads have configurable size restrictions.
-- Per-session request rate limiting helps control excessive requests.
-- SQLite provides persistent session and profile storage.
-- RAG confidence filtering helps exclude weak retrieval matches.
-- AI responses use reliability instructions to discourage fabricated farming recommendations.
-
-## ⚠️ Important Notes & Limitations
-
-- Weather information is sourced from Open-Meteo and is not an official IMD forecast.
-- Mandi price retrieval requires valid data.gov.in API credentials and a resource ID.
-- Crop image analysis requires a configured Gemini API key.
-- Semantic retrieval requires NumPy, FAISS, and Sentence Transformers. Otherwise, lexical retrieval is used as a fallback.
-- The current SSE endpoint chunks the completed LLM response into words. It does not yet provide native token-by-token streaming from the model provider.
-- Agricultural recommendations are informational. Farmers should consult their local Krishi Vigyan Kendra (KVK) or agriculture officer before making high-impact treatment decisions.
-
-## 🔮 Future Improvements
-
-- Speech-to-Text and Text-to-Speech for voice-based farmer interactions.
-- Real-time voice conversations in regional Indian languages.
-- Advanced crop disease detection and image-based recommendations.
-- Improved regional crop calendars and localized advisory systems.
-- Farmer-specific recommendations using historical crop and field data.
-- Expanded agricultural datasets and retrieval evaluation.
-
-## 🤝 Contributing
-
-Contributions, suggestions, and ideas are welcome!
-
-1. Fork the repository.
-2. Create a feature branch.
-3. Commit your changes.
-4. Submit a pull request.
-
-## 👨‍💻 Author
-
-**Pranav Patil**
-
-Generative AI Engineer | AI & LLM Applications
-
-- [GitHub](https://github.com/vrbeirer)
-- [LinkedIn](https://www.linkedin.com/in/patil04)
-- [Portfolio](https://pranavp-portfolio.vercel.app/)
+- Weather is an Open-Meteo forecast, not an official IMD warning.
+- Mandi prices need a valid data.gov.in key and resource ID; without them the assistant says so instead of guessing.
+- Crop-photo analysis needs a Gemini key. A blurry or corrupt photo returns a friendly "could not be read" message rather than a server error.
+- Semantic retrieval is optional. On a free tier the app runs lexical retrieval; the UI and answers stay the same, but very paraphrased questions retrieve less precisely.
+- Advice is informational. Farmers should confirm high-impact treatment decisions with a local KVK or agriculture officer.
 
 ---
 
 <div align="center">
 
-  **🌾 Making agricultural knowledge accessible, one conversation at a time.**
+<img src="assets/krishi-logo.svg" alt="" width="34" />
 
-  *Built with ❤️ for India's farming community - By Pranav*
+**Designed and developed by Pranav Patil · 2026**
+
+<sub>Built for the people who grow our food.</sub>
 
 </div>

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Krishi.ai logo">
+<defs><linearGradient id="kbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#336b47"/><stop offset="1" stop-color="#1c452c"/></linearGradient></defs>
+<rect width="128" height="128" rx="30" fill="url(#kbg)"/>
+<circle cx="94" cy="32" r="12" fill="#e8b84b"/>
+<path d="M64 101V63" stroke="#f8f3e5" stroke-width="9" stroke-linecap="round"/>
+<path d="M66 72c0-17 12-30 30-30 0 17-13 30-30 30Z" fill="#9bd58f"/>
+<path d="M62 83c0-16-12-28-28-28 0 16 11 28 28 28Z" fill="#cbe8a8"/>
+<path d="M43 105h42" stroke="#e8b84b" stroke-width="7" stroke-linecap="round"/>
+</svg>
