@@ -160,6 +160,31 @@ OPENROUTER_BASE_URL        = os.getenv("OPENROUTER_BASE_URL", "https://openroute
 OPENROUTER_SITE_NAME       = os.getenv("OPENROUTER_SITE_NAME", "Krishi.ai").strip()
 OPENROUTER_TIMEOUT_SECONDS = max(5, min(30, int(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "12"))))
 
+# The last model that really answered. Retired model names return 404/400, so
+# starting from the working model avoids a slow failure loop on every request
+# (this matters most for photo analysis).
+_GEMINI_GOOD_MODEL = ""
+_VISION_GOOD_MODEL = ""
+
+IMAGE_MIME_BY_MAGIC = (
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+
+
+def _sniff_image_mime(blob: bytes) -> str:
+    """Return the image media type from its first bytes, or '' if unreadable."""
+    if not blob:
+        return ""
+    for prefix, mime in IMAGE_MIME_BY_MAGIC:
+        if blob.startswith(prefix):
+            return mime
+    if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
 DATA_GOV_IN_API_KEY        = os.getenv("DATA_GOV_IN_API_KEY", "").strip()
 DATA_GOV_IN_RESOURCE_ID    = os.getenv("DATA_GOV_IN_RESOURCE_ID", "").strip()
 
@@ -915,11 +940,16 @@ def _dedupe_models(models: list[str]) -> list[str]:
 
 
 def _gemini_model_order(vision: bool = False) -> list[str]:
-    models = [GEMINI_VISION_MODEL or GEMINI_MODEL, GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]
-    return _dedupe_models(models)
+    models = _dedupe_models([GEMINI_VISION_MODEL or GEMINI_MODEL, GEMINI_MODEL, *GEMINI_FALLBACK_MODELS])
+    good = _VISION_GOOD_MODEL if vision else _GEMINI_GOOD_MODEL
+    if good and good in models:
+        models.remove(good)
+        models.insert(0, good)
+    return models
 
 
-def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: float = 0.2) -> tuple[str, str]:
+def _gemini_chat(messages: list[dict], *, max_tokens: int = 900, temperature: float = 0.2) -> tuple[str, str]:
+    global _GEMINI_GOOD_MODEL
     if not GOOGLE_API_KEY:
         raise RuntimeError("GOOGLE_API_KEY not configured")
     system_parts = [m["content"] for m in messages if m["role"] == "system"]
@@ -928,7 +958,12 @@ def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: fl
                     for m in messages if m["role"] != "system"]
     payload: dict[str, Any] = {
         "contents": conversation,
-        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens, "topP": 0.9},
+        "generationConfig": {
+            "temperature": temperature, "maxOutputTokens": max_tokens, "topP": 0.9,
+            # Gemini 3 counts hidden thinking tokens against maxOutputTokens,
+            # which silently truncated short farmer answers. Turn it off.
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
     }
     if system_parts:
         payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
@@ -947,11 +982,20 @@ def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: fl
                 break
 
             if resp.status_code in {404, 400}:
-                # Retired/renamed model: try the next configured model.
                 try:
                     detail = resp.json().get("error", {}).get("message", "")[:180]
                 except (ValueError, AttributeError):
                     detail = resp.text[:180]
+                if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"] and (
+                    "thinking" in detail.lower() or "invalid argument" in detail.lower()
+                ):
+                    # Model that rejects the thinking switch: retry the same
+                    # model without it instead of skipping the model.
+                    payload["generationConfig"].pop("thinkingConfig", None)
+                    last_error = f"Gemini {model} ignored thinkingConfig: {detail}"
+                    logger.info("%s", last_error)
+                    continue
+                # Retired/renamed model: try the next configured model.
                 last_error = f"Gemini {model} HTTP {resp.status_code}: {detail}"
                 logger.warning("%s", last_error)
                 break
@@ -976,6 +1020,7 @@ def _gemini_chat(messages: list[dict], *, max_tokens: int = 700, temperature: fl
             if not text or not text.strip():
                 last_error = f"Gemini {model} returned an empty answer"
                 break
+            _GEMINI_GOOD_MODEL = model
             return text.strip(), model
 
     raise RuntimeError(last_error)
@@ -1090,13 +1135,13 @@ def _openrouter_chat(messages: list[dict], *, max_tokens: int = 700, temperature
 
     raise RuntimeError(last_error)
 
-def _call_llm(messages: list[dict], max_tokens: int = 700) -> tuple[str, str]:
+def _call_llm(messages: list[dict], max_tokens: int = 900) -> tuple[str, str]:
     """Try Gemini → Groq → OpenRouter. Returns (answer, model_name)."""
     if GOOGLE_API_KEY:
         try:
             return _gemini_chat(messages, max_tokens=max_tokens)
         except IncompleteModelAnswer:
-            return _gemini_chat(messages, max_tokens=max_tokens + 300)
+            return _gemini_chat(messages, max_tokens=max_tokens + 600)
         except RuntimeError as exc:
             logger.warning("Gemini failed: %s", str(exc)[:200])
 
@@ -1104,7 +1149,7 @@ def _call_llm(messages: list[dict], max_tokens: int = 700) -> tuple[str, str]:
         try:
             return _groq_chat(messages, max_tokens=max_tokens)
         except IncompleteModelAnswer:
-            return _groq_chat(messages, max_tokens=max_tokens + 300)
+            return _groq_chat(messages, max_tokens=max_tokens + 600)
         except RuntimeError as exc:
             logger.warning("Groq failed: %s", str(exc)[:200])
 
@@ -1112,7 +1157,7 @@ def _call_llm(messages: list[dict], max_tokens: int = 700) -> tuple[str, str]:
         try:
             return _openrouter_chat(messages, max_tokens=max_tokens)
         except IncompleteModelAnswer:
-            return _openrouter_chat(messages, max_tokens=max_tokens + 300)
+            return _openrouter_chat(messages, max_tokens=max_tokens + 600)
         except RuntimeError as exc:
             logger.warning("OpenRouter failed: %s", str(exc)[:200])
 
@@ -1206,10 +1251,12 @@ def _build_system_prompt(
 LANGUAGE RULE: Always respond in {language_name}. Stay consistent throughout.
 
 RESPONSE STYLE:
-- Write like a trusted local agriculture officer — respectful, plain, practical.
-- Use **bold** for key labels. Numbered steps for procedures. Bullets for options.
-- Keep answers to 3–6 sentences unless detail is requested.
-- After your answer, ask at most ONE short, natural follow-up question about one detail, and only if it would genuinely improve your advice. Never list multiple questions or offer a menu of questions.
+- Sound like a trusted local agriculture officer: warm, plain, practical.
+- Start with one short sentence that directly answers the question.
+- Then give 3–5 short bullet points, one idea each. Start every bullet with "- " and keep it under about 15 words. Use **bold** on the key word in a bullet so it is easy to scan.
+- If the farmer must follow steps in order, use a short numbered list instead of bullets.
+- Keep the whole answer under about 140 words unless the farmer explicitly asks for detail. Never write one long paragraph.
+- After the bullets, leave a blank line and ask at most ONE short follow-up question about one detail, and only if it would genuinely improve your advice. Never list multiple questions or offer a menu of questions.
 - Never use internal labels such as "LIVE DATA NOTE", "OUTPUT CHECK", "INTENT", or "REFERENCE KNOWLEDGE" in the answer.
 - Never expose raw knowledge-file text in your answer.
 
@@ -1565,6 +1612,7 @@ def analyze_image():
     Farmer uploads a crop image (multipart field 'image' or 'file', or base64 JSON).
     Uses Gemini Vision to analyze symptoms and return advice.
     """
+    global _VISION_GOOD_MODEL
     if not GOOGLE_API_KEY:
         return jsonify({"success": False, "error": "Image analysis requires GOOGLE_API_KEY (Gemini Vision)."}), 503
 
@@ -1582,50 +1630,50 @@ def analyze_image():
     ).strip()[:500]
 
     # Accept base64 from JSON or a file from multipart (our UI sends 'image').
-    image_b64 = ""
-    media_type = "image/jpeg"
-
     upload = request.files.get("image") or request.files.get("file")
+    file_bytes = b""
     if "image" in data and isinstance(data.get("image"), str):
         raw_image = str(data["image"])
         if raw_image.startswith("data:"):
-            header, raw_image = raw_image.split(",", 1)
-            mt = re.search(r"data:([^;]+);", header)
-            if mt:
-                media_type = mt.group(1)
-        image_b64 = raw_image
+            raw_image = raw_image.split(",", 1)[-1]
+        try:
+            file_bytes = base64.b64decode(raw_image, validate=False)
+        except (ValueError, TypeError):
+            file_bytes = b""
     elif upload is not None:
         file_bytes = upload.read(8 * 1024 * 1024 + 1)
         if len(file_bytes) > 8 * 1024 * 1024:
             return jsonify({"success": False, "error": "Image is too large (max 8 MB)."}), 413
-        if not file_bytes:
-            return jsonify({"success": False, "error": "Empty image data."}), 400
-        image_b64 = base64.b64encode(file_bytes).decode()
-        ext = Path(upload.filename or "x.jpg").suffix.lower()
-        media_type = {
-            "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
-            "webp": "image/webp", "gif": "image/gif",
-        }.get(ext.lstrip("."), "")
-        if not media_type:
-            guess = str(upload.mimetype or "")
-            media_type = guess if guess in {"image/jpeg", "image/png", "image/webp", "image/gif"} else "image/jpeg"
     else:
         return jsonify({"success": False, "error": "Send 'image' in JSON or multipart."}), 400
 
-    if not image_b64:
+    if not file_bytes:
         return jsonify({"success": False, "error": "Empty image data."}), 400
+    if len(file_bytes) > 8 * 1024 * 1024:
+        return jsonify({"success": False, "error": "Image is too large (max 8 MB)."}), 413
+
+    # Reject unreadable files before spending a slow vision request on them.
+    sniffed = _sniff_image_mime(file_bytes)
+    if not sniffed:
+        return jsonify({
+            "success": False,
+            "error": "That image could not be read. Please take a clear JPG, PNG, or WebP photo and try again.",
+        }), 422
+    media_type = sniffed
+    image_b64 = base64.b64encode(file_bytes).decode()
 
     prompt = (
         f"You are Krishi.ai, an agricultural expert assistant for Indian farmers. "
         f"Respond in {language_name}. "
-        "Analyze this crop image carefully. Identify: (1) crop type if visible, "
-        "(2) any visible symptoms — leaf color, texture, spots, lesions, wilting, pest damage, "
-        "(3) likely cause — disease, pest, nutrient deficiency, environmental stress, "
-        "(4) recommended action — confirmation steps, treatment options, when to consult a KVK. "
-        "Be specific but cautious — recommend expert confirmation for serious issues. "
-        "Do not invent product names or doses without knowing the exact pathogen. "
-        "Write in plain farmer-friendly language. Do not use headings or labels. "
-        "End with at most ONE short natural follow-up question about one detail if it would help."
+        "Look at this crop photo and answer like a helpful local agriculture officer. "
+        "Keep it short and scannable: start with one plain sentence naming what you see, "
+        "then give 3 to 5 short bullet points (each starting with \"- \") covering the symptoms, "
+        "the most likely cause, what to do first, and what to watch. "
+        "Use **bold** only on the key term in a bullet. "
+        "Be cautious: do not invent product names, doses, or a disease name you cannot see. "
+        "If the photo is unclear, say what extra photo would help. "
+        "Do not use headings or internal labels. "
+        "End with at most ONE short natural follow-up question on its own line."
     )
     if additional_context:
         prompt += f"\n\nFarmer's note: {additional_context}"
@@ -1639,67 +1687,90 @@ def analyze_image():
             ],
         }],
         "systemInstruction": {"parts": [{"text": prompt}]},
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900},
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 800,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
     }
 
+    # Fast path: one attempt per model, with the last successful model first.
+    # A hard "cannot read this image" error would repeat on every model, so
+    # stop immediately instead of retrying the whole chain.
     last_error = "Image analysis failed"
-    bad_image = False
-    for model in _gemini_model_order(vision=True):
+    for model in _gemini_model_order(vision=True)[:3]:
         url = f"{GEMINI_BASE_URL}/{model}:generateContent?key={GOOGLE_API_KEY}"
+        resp = None
         for attempt in range(2):
             try:
-                resp = requests.post(url, json=payload, timeout=(5, 25))
+                resp = requests.post(url, json=payload, timeout=(4, 20))
             except requests.RequestException as exc:
                 last_error = f"Gemini vision network error ({type(exc).__name__})"
-                if attempt == 0:
-                    time.sleep(0.8)
-                    continue
+                resp = None
                 break
-
-            if resp.status_code in {404, 400}:
+            # Some model aliases reject the thinking switch with a generic
+            # "invalid argument". Drop it and retry the same model once.
+            if resp.status_code == 400 and attempt == 0 and "thinkingConfig" in payload["generationConfig"]:
                 try:
-                    detail = resp.json().get("error", {}).get("message", "")[:200]
+                    probe = resp.json().get("error", {}).get("message", "")[:200]
                 except (ValueError, AttributeError):
-                    detail = resp.text[:200]
-                if resp.status_code == 400 and "image" in detail.lower():
-                    bad_image = True
-                last_error = f"Gemini {model} HTTP {resp.status_code}: {detail}"
-                logger.warning("%s", last_error)
-                break
-
-            if resp.status_code >= 400:
-                last_error = f"Gemini {model} HTTP {resp.status_code}"
-                if resp.status_code in {408, 425, 429, 500, 502, 503, 504} and attempt == 0:
-                    time.sleep(0.8)
+                    probe = resp.text[:200]
+                low = probe.lower()
+                if "image" not in low and ("thinking" in low or "invalid argument" in low):
+                    payload["generationConfig"].pop("thinkingConfig", None)
+                    logger.info("Gemini vision %s retry without thinkingConfig: %s", model, probe[:120])
+                    resp = None
                     continue
-                break
+            break
+        if resp is None:
+            continue
 
+        if resp.status_code == 400:
             try:
-                candidate = resp.json()["candidates"][0]
-                parts = (candidate.get("content") or {}).get("parts") or []
-                analysis = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
-            except (KeyError, IndexError, TypeError, ValueError):
-                last_error = f"Gemini {model} returned an unexpected response"
-                break
+                detail = resp.json().get("error", {}).get("message", "")[:200]
+            except (ValueError, AttributeError):
+                detail = resp.text[:200]
+            last_error = f"Gemini {model} HTTP 400: {detail}"
+            logger.warning("%s", last_error)
+            if "image" in detail.lower():
+                return jsonify({
+                    "success": False,
+                    "error": "That image could not be read. Please take a clear JPG, PNG, or WebP photo and try again.",
+                }), 422
+            continue
 
-            analysis = _sanitize_answer(analysis)
-            if not analysis:
-                last_error = f"Gemini {model} returned an empty answer"
-                break
-            return jsonify({
-                "success": True,
-                "analysis": analysis,
-                "response": analysis,
-                "language": language_code,
-                "model": model,
-            })
+        if resp.status_code == 404:
+            last_error = f"Gemini {model} HTTP 404"
+            continue
+
+        if resp.status_code >= 400:
+            last_error = f"Gemini {model} HTTP {resp.status_code}"
+            if resp.status_code in {408, 425, 429, 500, 502, 503, 504}:
+                continue
+            break
+
+        try:
+            candidate = resp.json()["candidates"][0]
+            parts = (candidate.get("content") or {}).get("parts") or []
+            analysis = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        except (KeyError, IndexError, TypeError, ValueError):
+            last_error = f"Gemini {model} returned an unexpected response"
+            continue
+
+        analysis = _sanitize_answer(analysis)
+        if not analysis:
+            last_error = f"Gemini {model} returned an empty answer"
+            continue
+        _VISION_GOOD_MODEL = model
+        return jsonify({
+            "success": True,
+            "analysis": analysis,
+            "response": analysis,
+            "language": language_code,
+            "model": model,
+        })
 
     logger.warning("Image analysis failed (mime=%s): %s", media_type, last_error[:200])
-    if bad_image:
-        return jsonify({
-            "success": False,
-            "error": "That image could not be read. Please take a clear JPG, PNG, or WebP photo and try again.",
-        }), 422
     return jsonify({
         "success": False,
         "error": "Image analysis is temporarily unavailable. Please try again, or describe the symptoms in text.",
